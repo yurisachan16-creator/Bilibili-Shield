@@ -415,6 +415,16 @@
         }
         init() {
             const self = this;
+            const parseQuery = (urlStr) => {
+                try {
+                    const u = new URL(String(urlStr), location.href);
+                    const q = {};
+                    u.searchParams.forEach((v, k) => { q[k] = v; });
+                    return { href: u.href, query: q };
+                } catch(e) {
+                    return { href: String(urlStr), query: {} };
+                }
+            };
             // 劫持 Fetch API
             unsafeWindow.fetch = async function(...args) {
                 const url = args[0] instanceof Request ? args[0].url : args[0];
@@ -422,6 +432,28 @@
                 if (CONFIG.settings.blockAds === true && (url.includes('cm.bilibili.com') || url.includes('data.bilibili.com'))) return new Response(JSON.stringify({code:0,data:{}}));
 
                 const response = await self.originalFetch.apply(this, args);
+                if (url.includes('/x/player') && url.includes('playurl')) {
+                    try {
+                        const parsed = parseQuery(url);
+                        const clone = response.clone();
+                        clone.json().then(j => {
+                            const data = j?.data || {};
+                            const diag = unsafeWindow._biliShieldQualityDiag = unsafeWindow._biliShieldQualityDiag || {};
+                            diag.playurl = {
+                                ts: Date.now(),
+                                status: response.status,
+                                url: String(parsed.href).slice(0, 500),
+                                qn: parsed.query?.qn ? parseInt(parsed.query.qn, 10) : null,
+                                fnval: parsed.query?.fnval ? parseInt(parsed.query.fnval, 10) : null,
+                                fourk: parsed.query?.fourk ? parseInt(parsed.query.fourk, 10) : null,
+                                quality: data.quality ?? data?.dash?.quality ?? null,
+                                accept_quality: data.accept_quality ?? data.acceptQuality ?? null,
+                            };
+                            if (unsafeWindow._biliShieldUpdateQuality) unsafeWindow._biliShieldUpdateQuality();
+                            if (response.status !== 200) Logger.warn(`playurl 状态异常: ${response.status}`);
+                        }).catch(()=>{});
+                    } catch(e) {}
+                }
                 // 针对评论区和推荐流的 API 进行二次处理
                 if (url.includes('/x/web-interface/wbi/index/top/feed') || url.includes('/reply')) {
                     const clone = response.clone();
@@ -435,6 +467,26 @@
                 send(body) {
                     const originalReady = this.onreadystatechange;
                     this.onreadystatechange = function() {
+                        if (this.readyState === 4 && this._url && String(this._url).includes('/x/player') && String(this._url).includes('playurl')) {
+                            try {
+                                const parsed = parseQuery(this._url);
+                                const data = JSON.parse(this.responseText);
+                                const d = data?.data || {};
+                                const diag = unsafeWindow._biliShieldQualityDiag = unsafeWindow._biliShieldQualityDiag || {};
+                                diag.playurl = {
+                                    ts: Date.now(),
+                                    status: this.status,
+                                    url: String(parsed.href).slice(0, 500),
+                                    qn: parsed.query?.qn ? parseInt(parsed.query.qn, 10) : null,
+                                    fnval: parsed.query?.fnval ? parseInt(parsed.query.fnval, 10) : null,
+                                    fourk: parsed.query?.fourk ? parseInt(parsed.query.fourk, 10) : null,
+                                    quality: d.quality ?? d?.dash?.quality ?? null,
+                                    accept_quality: d.accept_quality ?? d.acceptQuality ?? null,
+                                };
+                                if (unsafeWindow._biliShieldUpdateQuality) unsafeWindow._biliShieldUpdateQuality();
+                                if (this.status !== 200) Logger.warn(`playurl 状态异常: ${this.status}`);
+                            } catch(e) {}
+                        }
                         if (this.readyState === 4 && this.status === 200 && self.isTarget(this._url)) {
                             try {
                                 const data = JSON.parse(this.responseText);
@@ -505,9 +557,13 @@
         init() {
             if (document.cookie.includes('DedeUserID')) return; // 已登录则不处理
 
+            unsafeWindow._biliShieldUnlockQualityNow = (opts) => this.unlockQuality(opts);
+            unsafeWindow._biliShieldBindQualityMenu = () => this.bindQualityMenuInterceptor();
+
             // 1080P 画质解锁
             if (CONFIG.settings.unlockHighQuality === true) {
                 Logger.info("✅ 画质解锁");
+                this.bindQualityMenuInterceptor();
                 this.unlockQuality();
             } else {
                 this.cleanQualityConfig();
@@ -531,22 +587,369 @@
         cleanQualityConfig() { try { localStorage.removeItem('bpx_player_profile'); localStorage.removeItem('bilibili_player_codec_prefer_type'); } catch(e) {} }
 
         // 模拟登录态以获取高画质
-        unlockQuality() {
-            ['bilibili_player_codec_prefer_type','b_miniplayer','recommend_auto_play','bpx_player_profile'].forEach(k=>{const v=GM_getValue(k);if(v)localStorage.setItem(k,v)});
-            const originSetItem = localStorage.setItem;
-            localStorage.setItem = function(k,v){ if(k==='bpx_player_profile'){try{const p=JSON.parse(v);if(!p.audioEffect)p.audioEffect={};v=JSON.stringify(p)}catch(e){}} originSetItem.call(this,k,v); };
-            Object.defineProperty(Object.prototype, 'isViewToday', { get:()=>true, configurable:true });
-            Object.defineProperty(Object.prototype, 'isVideoAble', { get:()=>true, configurable:true });
-            const originSetTimeout = unsafeWindow.setTimeout;
-            unsafeWindow.setTimeout = function(f,d){if(d===3e4)d=3e8;return originSetTimeout.call(this,f,d)};
-            setInterval(()=>{
-                const btn = document.querySelector('.bpx-player-toast-confirm-login');
-                if(btn) {
-                    btn.click();
-                    if(CONFIG.settings.waitHighQualityLoad && unsafeWindow.player) { const el = unsafeWindow.player.mediaElement(); if(el && !el.paused) { el.pause(); setTimeout(()=>el.play(), 500); } }
-                    setTimeout(()=>{ if(unsafeWindow.player) unsafeWindow.player.requestQuality({'1080':80,'720':64}[CONFIG.settings.preferQuality]||80); }, 5000);
+        unlockQuality(opts = {}) {
+            if (this._hqUnlockRunning) {
+                if (typeof opts?.wantedQn === 'number') {
+                    this._hqNextWantedQn = opts.wantedQn;
+                    this._hqNextWantedLabel = opts.label || null;
                 }
-            }, 2000);
+                return;
+            }
+            this._hqUnlockRunning = true;
+            if (typeof Object.prototype.isViewToday !== 'undefined') { try { delete Object.prototype.isViewToday; } catch(e) {} }
+            if (typeof Object.prototype.isVideoAble !== 'undefined') { try { delete Object.prototype.isVideoAble; } catch(e) {} }
+
+            const qualityMap = { '1080': 80, '720': 64, '480': 32 };
+            const preferQn = qualityMap[String(CONFIG.settings.preferQuality || '1080')] || 80;
+            const video = document.querySelector('video');
+
+            const diag = unsafeWindow._biliShieldQualityDiag = unsafeWindow._biliShieldQualityDiag || {};
+            diag.lastRunAt = Date.now();
+            diag.preferQn = preferQn;
+            diag.supported = [];
+            diag.requested = null;
+            diag.resultQn = null;
+            diag.note = '';
+            if (typeof opts?.wantedQn === 'number') {
+                diag.userWantedQn = opts.wantedQn;
+                diag.userWantedLabel = opts.label || null;
+                diag.userWantedAt = Date.now();
+            }
+
+            const updateUI = () => { if (unsafeWindow._biliShieldUpdateQuality) unsafeWindow._biliShieldUpdateQuality(); };
+            const isMobile = () => /(^|\.)m\.bilibili\.com$/i.test(location.hostname);
+            const normQn = (v) => {
+                if (typeof v === 'number') return v;
+                if (typeof v === 'string') {
+                    const n = parseInt(v, 10);
+                    return Number.isNaN(n) ? null : n;
+                }
+                if (v && typeof v === 'object') return v.qn ?? v.quality ?? v.id ?? v.value ?? null;
+                return null;
+            };
+            const findPlayer = () => {
+                const direct = unsafeWindow.player;
+                if (direct && typeof direct.getQuality === 'function' && typeof direct.requestQuality === 'function') return direct;
+                const keys = Object.keys(unsafeWindow).filter(k => /player/i.test(k)).slice(0, 120);
+                for (const k of keys) {
+                    const v = unsafeWindow[k];
+                    if (v && typeof v.getQuality === 'function' && typeof v.requestQuality === 'function') return v;
+                }
+                return null;
+            };
+            const getPlayer = () => findPlayer();
+
+            const finish = () => {
+                this._hqUnlockRunning = false;
+                if (typeof this._hqNextWantedQn === 'number') {
+                    const next = this._hqNextWantedQn;
+                    const label = this._hqNextWantedLabel;
+                    this._hqNextWantedQn = null;
+                    this._hqNextWantedLabel = null;
+                    setTimeout(() => this.unlockQuality({ wantedQn: next, label }), 500);
+                }
+            };
+
+            const run = (player) => {
+                if (!player || typeof player.getQuality !== 'function') {
+                    diag.note = 'no-player';
+                    updateUI();
+                    Toast.info('画质解锁：未找到播放器对象');
+                    finish();
+                    return;
+                }
+
+                if (video && !this._hqVideoMonInstalled) {
+                    this._hqVideoMonInstalled = true;
+                    const mon = this._hqVideoMon = { start: Date.now(), pauses: 0, stalls: 0, errors: 0, lastPauseAt: 0 };
+                    const maybeWarn = () => {
+                        const elapsed = Date.now() - mon.start;
+                        if (elapsed < 5000) return;
+                        if (mon.errors >= 1 || mon.stalls >= 6 || mon.pauses >= 8) {
+                            if (!mon.warned) {
+                                mon.warned = true;
+                                Toast.error('检测到播放器频繁暂停/卡顿，可能存在登录限制或脚本/扩展冲突');
+                            }
+                            const diag2 = unsafeWindow._biliShieldQualityDiag = unsafeWindow._biliShieldQualityDiag || {};
+                            diag2.note = 'unstable-playback';
+                            updateUI();
+                        }
+                    };
+                    video.addEventListener('pause', () => { mon.pauses++; mon.lastPauseAt = Date.now(); maybeWarn(); }, { passive: true });
+                    video.addEventListener('waiting', () => { mon.stalls++; maybeWarn(); }, { passive: true });
+                    video.addEventListener('stalled', () => { mon.stalls++; maybeWarn(); }, { passive: true });
+                    video.addEventListener('error', () => { mon.errors++; maybeWarn(); }, { passive: true });
+                }
+
+                const clickConfirmOnce = () => {
+                    const selectors = ['.bpx-player-toast-confirm-login', '.bpx-player-toast-confirm', '.bpx-player-dialog-btn-confirm', '.bpx-player-dialog .btn-confirm'];
+                    for (const sel of selectors) {
+                        const el = document.querySelector(sel);
+                        if (el) { try { el.click(); return true; } catch(e) {} }
+                    }
+                    return false;
+                };
+
+            const parseSupportedList = (raw) => {
+                if (!raw) return [];
+                if (Array.isArray(raw)) {
+                    return raw.map(item => {
+                        if (typeof item === 'number') return item;
+                        if (typeof item === 'string') return parseInt(item, 10);
+                        if (item && typeof item === 'object') return item.qn ?? item.quality ?? item.id ?? item.value ?? null;
+                        return null;
+                    }).filter(v => typeof v === 'number' && !Number.isNaN(v));
+                }
+                if (raw && typeof raw === 'object') {
+                    const arr = raw.list || raw.quality || raw.supported || raw.data || null;
+                    return parseSupportedList(arr);
+                }
+                return [];
+            };
+
+                const getSupportedQnList = () => {
+                    try {
+                        if (typeof player.getSupportedQualityList === 'function') return parseSupportedList(player.getSupportedQualityList());
+                    } catch(e) {}
+                    try {
+                        if (typeof player.getMediaInfo === 'function') {
+                            const info = player.getMediaInfo();
+                            return parseSupportedList(info?.acceptQuality || info?.accept_quality || info?.quality || info?.support_quality);
+                        }
+                    } catch(e) {}
+                    return [];
+                };
+
+            const chooseTargetQn = (supported, prefer) => {
+                const list = Array.from(new Set((supported || []).filter(n => typeof n === 'number'))).sort((a,b)=>a-b);
+                if (!list.length) return prefer;
+                const le = list.filter(n => n <= prefer);
+                return (le.length ? le[le.length - 1] : list[list.length - 1]);
+            };
+
+                const trySetVipQuality = () => {
+                    if (typeof player.setVipQuality !== 'function') return;
+                    try {
+                        const res = player.setVipQuality(true);
+                        if (res && typeof res.then === 'function') res.catch(()=>{});
+                    } catch(e) {
+                        try { player.setVipQuality(1); } catch(e2) {}
+                    }
+                };
+
+                const tryRequestQuality = (qn) => {
+                    const calls = [
+                        () => player.requestQuality(qn),
+                        () => player.requestQuality({ qn }),
+                        () => player.requestQuality({ quality: qn }),
+                    ];
+                    for (const fn of calls) {
+                        try {
+                            const res = fn();
+                            if (res && typeof res.then === 'function') res.catch(()=>{});
+                            return true;
+                        } catch(e) {}
+                    }
+                    return false;
+                };
+
+                const supported = getSupportedQnList();
+                diag.supported = supported;
+                const wantedQn = typeof opts?.wantedQn === 'number' ? opts.wantedQn : (typeof diag.userWantedQn === 'number' ? diag.userWantedQn : null);
+                const targetQn = chooseTargetQn(supported, wantedQn || preferQn);
+                diag.requested = targetQn;
+                updateUI();
+
+                clickConfirmOnce();
+                trySetVipQuality();
+
+                const beforeQn = (() => { try { return player.getQuality(); } catch(e) { return null; } })();
+                if (typeof beforeQn === 'number') diag.beforeQn = beforeQn;
+
+                if (video && video.error) {
+                    diag.note = 'video-error';
+                    updateUI();
+                    Toast.error('画质解锁：检测到视频播放错误，可能被拦截或风控');
+                    finish();
+                    return;
+                }
+
+                let retries = 0;
+                const maxRetries = 2;
+                const requestStartAt = Date.now();
+                const request = () => {
+                    diag.note = retries ? 'retrying' : 'requested';
+                    updateUI();
+                    return tryRequestQuality(targetQn);
+                };
+
+                const ok = request();
+                Logger.info(`画质请求: ${targetQn}${supported.length ? ` (supported: ${supported.join(',')})` : ''}`);
+                if (!ok) {
+                    diag.note = 'request-failed';
+                    updateUI();
+                    Toast.info('画质解锁：播放器拒绝请求');
+                    finish();
+                    return;
+                }
+
+                const check = () => {
+                    let afterQn = null;
+                    try { afterQn = player.getQuality(); } catch(e) {}
+                    diag.resultQn = afterQn;
+                    const afterNum = normQn(afterQn);
+                    if (typeof afterNum === 'number' && afterNum === targetQn) {
+                        diag.note = 'applied';
+                        updateUI();
+                        finish();
+                        return;
+                    }
+
+                    const playurl = diag.playurl || null;
+                    const playurlTs = typeof playurl?.ts === 'number' ? playurl.ts : 0;
+                    const playurlStatus = typeof playurl?.status === 'number' ? playurl.status : null;
+                    const accept = Array.isArray(playurl?.accept_quality) ? playurl.accept_quality.map(normQn).filter(n => typeof n === 'number') : [];
+                    const serverQn = normQn(playurl?.qn);
+                    const serverQuality = normQn(playurl?.quality);
+                    const wantedLabel = String(diag.userWantedLabel || '');
+                    const isLoginRequiredLabel = /登录/.test(wantedLabel) || /login/i.test(wantedLabel);
+
+                    if (playurlStatus !== null && playurlStatus !== 200) {
+                        diag.note = 'playurl-blocked';
+                        updateUI();
+                        Toast.error(`画质解锁：playurl 请求异常 (${playurlStatus})，可能被风控/拦截`);
+                        finish();
+                        return;
+                    }
+
+                    if (accept.length && playurlTs >= requestStartAt && !accept.includes(targetQn)) {
+                        diag.note = 'server-limited';
+                        updateUI();
+                        Toast.info('画质解锁：服务端未开放目标清晰度（未登录可能被限制）');
+                        finish();
+                        return;
+                    }
+
+                    if (playurlTs >= requestStartAt && serverQuality !== null && serverQuality < targetQn && isLoginRequiredLabel) {
+                        diag.note = 'server-limited';
+                        updateUI();
+                        Toast.info('画质解锁：该清晰度标注“登录即享”，未登录无法切换');
+                        finish();
+                        return;
+                    }
+
+                    if (playurlTs >= requestStartAt && serverQn !== null && serverQn !== targetQn && isLoginRequiredLabel) {
+                        diag.note = 'server-limited';
+                        updateUI();
+                        Toast.info('画质解锁：服务端未按目标清晰度下发（可能需要登录）');
+                        finish();
+                        return;
+                    }
+
+                    diag.note = 'not-applied';
+                    updateUI();
+
+                    if (retries < maxRetries) {
+                        retries++;
+                        setTimeout(() => { request(); setTimeout(check, 1800); }, 3500);
+                        return;
+                    }
+
+                    if (video && video.paused && !document.hidden) {
+                        try { video.play().catch(()=>{}); } catch(e) {}
+                    }
+                    finish();
+                };
+                setTimeout(check, 1500);
+            };
+
+            const firstPlayer = getPlayer();
+            if (firstPlayer && typeof firstPlayer.getQuality === 'function') {
+                run(firstPlayer);
+                return;
+            }
+
+            diag.note = 'waiting-player';
+            updateUI();
+            let tries = 0;
+            const timer = setInterval(() => {
+                tries++;
+                const p = getPlayer();
+                if (p && typeof p.getQuality === 'function') { clearInterval(timer); run(p); }
+                else if (tries >= 60) {
+                    clearInterval(timer);
+                    const playurl = diag.playurl || null;
+                    const accept = Array.isArray(playurl?.accept_quality) ? playurl.accept_quality.map(normQn).filter(n => typeof n === 'number') : [];
+                    const status = playurl?.status;
+
+                    if (typeof status === 'number' && status !== 200) {
+                        diag.note = 'playurl-blocked';
+                        updateUI();
+                        Toast.error(`画质解锁：playurl 请求异常 (${status})，可能被风控/拦截`);
+                        finish();
+                        return;
+                    }
+
+                    if (accept.length && !accept.includes(preferQn)) {
+                        diag.note = 'server-limited';
+                        updateUI();
+                        Toast.info('画质解锁：服务端未开放目标清晰度（未登录可能被限制）');
+                        finish();
+                        return;
+                    }
+
+                    diag.note = isMobile() ? 'mobile-no-player' : 'no-player';
+                    updateUI();
+                    Toast.info(isMobile() ? '画质解锁：移动端页面未暴露播放器接口，请切换到 www.bilibili.com 测试' : '画质解锁：播放器未就绪');
+                    finish();
+                }
+            }, 500);
+        }
+
+        bindQualityMenuInterceptor() {
+            if (this._hqMenuBound) return;
+            this._hqMenuBound = true;
+            const mapLabelToQn = (text) => {
+                const t = String(text || '').toUpperCase();
+                if (t.includes('4K')) return 120;
+                if (t.includes('1080P+') || t.includes('1080P＋')) return 112;
+                if (t.includes('1080P')) return 80;
+                if (t.includes('720P')) return 64;
+                if (t.includes('480P')) return 32;
+                if (t.includes('360P')) return 16;
+                return null;
+            };
+            document.addEventListener('click', (e) => {
+                if (CONFIG.settings.unlockHighQuality !== true) return;
+                const path = (typeof e.composedPath === 'function') ? e.composedPath() : [];
+                const nodes = path.length ? path : [e.target];
+                let hitText = null;
+                let inQualityMenu = false;
+                for (const n of nodes) {
+                    if (!n || n === document || n === window) continue;
+                    const cls = (n.className && typeof n.className === 'string') ? n.className : '';
+                    if (cls && (cls.includes('quality') || cls.includes('bpx-player-ctrl-quality') || cls.includes('bpx-player-ctrl-setting'))) inQualityMenu = true;
+                    if (!hitText && typeof n.innerText === 'string') {
+                        const txt = n.innerText.trim();
+                        if (/(4K|1080P\\+|1080P|720P|480P|360P)/i.test(txt)) hitText = txt;
+                    }
+                }
+                if (!inQualityMenu || !hitText) return;
+                const qn = mapLabelToQn(hitText);
+                if (typeof qn !== 'number') return;
+                const diag = unsafeWindow._biliShieldQualityDiag = unsafeWindow._biliShieldQualityDiag || {};
+                diag.userWantedQn = qn;
+                diag.userWantedLabel = hitText;
+                diag.userWantedAt = Date.now();
+                if (unsafeWindow._biliShieldUpdateQuality) unsafeWindow._biliShieldUpdateQuality();
+                if (/登录/.test(hitText) || /login/i.test(hitText)) {
+                    diag.note = 'server-limited';
+                    if (unsafeWindow._biliShieldUpdateQuality) unsafeWindow._biliShieldUpdateQuality();
+                    Toast.info('该清晰度标注“登录即享”，未登录无法切换');
+                    return;
+                }
+                this.unlockQuality({ wantedQn: qn, label: hitText });
+            }, true);
         }
 
         // --- 评论解锁核心逻辑 ---
@@ -872,6 +1275,7 @@
             await Utils.waitForBody();
             if(!document.getElementById('bili-shield-root')) this.renderUI();
             window._biliShieldUpdateStats = () => this.renderStats();
+            window._biliShieldUpdateQuality = () => this.renderQualityStatus();
         }
 
         // 渲染 Shadow DOM UI，隔离页面样式干扰
@@ -968,6 +1372,12 @@
                         <div class="setting-item"><span class="label">📺 解锁 1080P+</span><label class="switch"><input type="checkbox" id="sw_unlockHighQuality"><span class="slider"></span></label></div>
                         <div class="setting-item"><span class="label">⚖️ 防音画不同步</span><label class="switch"><input type="checkbox" id="sw_waitHighQualityLoad"><span class="slider"></span></label></div>
                         <div class="setting-item"><span class="label">🎨 偏好画质</span><select id="sel_preferQuality" style="padding:4px 8px;border-radius:8px;border:1px solid #ddd;outline:none;background:#f9f9f9;color:#555;"><option value="1080">1080P</option><option value="720">720P</option><option value="480">480P</option></select></div>
+                        <div class="setting-item" style="flex-direction:column;align-items:flex-start">
+                            <span class="label">📊 画质状态</span>
+                            <div id="qualityStatus" style="width:100%;margin-top:8px;font-size:12px;line-height:1.6;color:#666;word-break:break-all">-</div>
+                            <button class="btn" id="btnQualityDiag" style="margin-top:10px">刷新画质状态</button>
+                            <button class="btn" id="btnCopyQualityDiag" style="margin-top:10px;background:#FF6699">复制诊断信息</button>
+                        </div>
                         <div class="setting-item"><span class="label">👀 未登录看评论</span><label class="switch"><input type="checkbox" id="sw_unlockGuestComments"><span class="slider"></span></label></div>
                         <div class="setting-item"><span class="label">🏅 显示粉丝勋章</span><label class="switch"><input type="checkbox" id="sw_enableFanMedal"><span class="slider"></span></label></div>
                         <div class="setting-item"><span class="label">📝 显示笔记前缀</span><label class="switch"><input type="checkbox" id="sw_enableNotePrefix"><span class="slider"></span></label></div>
@@ -989,11 +1399,31 @@
                 $$('.tab').forEach(x=>x.classList.remove('active')); $$('.view').forEach(x=>x.classList.remove('active'));
                 t.classList.add('active'); $(`#${t.dataset.target}`).classList.add('active');
                 if(t.dataset.target==='dev') this.renderLogs();
+                if(t.dataset.target==='unlock') this.renderQualityStatus();
             });
             // 规则更新按钮
             $('#btnUpdate').onclick = () => {
                 const btn = $('#btnUpdate'); btn.innerText = "正在连接御坂网络...";
                 this.ruleManager.forceUpdate(); setTimeout(() => btn.innerText = "立即更新云端词库", 2000);
+            };
+            const btnQuality = $('#btnQualityDiag');
+            if (btnQuality) btnQuality.onclick = () => this.renderQualityStatus(true);
+            const btnCopyQuality = $('#btnCopyQualityDiag');
+            if (btnCopyQuality) btnCopyQuality.onclick = async () => {
+                const payload = {
+                    href: location.href,
+                    q: unsafeWindow.player?.getQuality?.(),
+                    supported: unsafeWindow.player?.getSupportedQualityList?.(),
+                    mediaInfo: unsafeWindow.player?.getMediaInfo?.(),
+                    shieldDiag: unsafeWindow._biliShieldQualityDiag,
+                };
+                const text = JSON.stringify(payload, null, 2);
+                try {
+                    await navigator.clipboard.writeText(text);
+                    Toast.success('诊断信息已复制');
+                } catch(e) {
+                    try { window.prompt('复制下面内容：', text); } catch(e2) { Toast.info('复制失败，请在控制台执行 copy(window._biliShieldQualityDiag)'); }
+                }
             };
             // 自动绑定开关
             const bind = (id, key) => {
@@ -1014,11 +1444,16 @@
                             if (key === 'unlockHighQuality' && e.target.checked === false) {
                                 localStorage.removeItem('bpx_player_profile'); localStorage.removeItem('bilibili_player_codec_prefer_type'); Toast.info('已清除画质锁定缓存');
                             }
+                            if (key === 'unlockHighQuality' && e.target.checked === true) {
+                                if (unsafeWindow._biliShieldBindQualityMenu) unsafeWindow._biliShieldBindQualityMenu();
+                                if (unsafeWindow._biliShieldUnlockQualityNow) unsafeWindow._biliShieldUnlockQualityNow();
+                            }
+                            if (key === 'unlockHighQuality' || key === 'waitHighQualityLoad') this.renderQualityStatus();
                         };
                     }
                 } else {
                     el.value = CONFIG.settings[key];
-                    el.onchange = (e) => { CONFIG.settings[key] = e.target.value; GM_setValue(`cfg_${key}`, e.target.value); };
+                    el.onchange = (e) => { CONFIG.settings[key] = e.target.value; GM_setValue(`cfg_${key}`, e.target.value); this.renderQualityStatus(); };
                 }
             };
             // 批量绑定
@@ -1030,6 +1465,71 @@
         renderStats() {
             const countEl = this.shadow.querySelector('#keywordCount');
             if(countEl) countEl.innerText = CONFIG.rules.black.strings.size + CONFIG.rules.black.regex.length + CONFIG.rules.white.strings.size + CONFIG.rules.white.regex.length;
+        }
+
+        renderQualityStatus(showToast = false) {
+            const el = this.shadow.querySelector('#qualityStatus');
+            if (!el) return;
+            const diag = unsafeWindow._biliShieldQualityDiag || {};
+            const p = unsafeWindow.player;
+            const normQn = (v) => {
+                if (typeof v === 'number') return v;
+                if (typeof v === 'string') {
+                    const n = parseInt(v, 10);
+                    return Number.isNaN(n) ? null : n;
+                }
+                if (v && typeof v === 'object') return v.qn ?? v.quality ?? v.id ?? v.value ?? null;
+                return null;
+            };
+            const normList = (raw) => {
+                if (!raw) return [];
+                if (Array.isArray(raw)) return raw.map(normQn).filter(n => typeof n === 'number' && !Number.isNaN(n));
+                if (raw && typeof raw === 'object') return normList(raw.list || raw.quality || raw.supported || raw.data);
+                return [];
+            };
+            let cur = null;
+            let supported = null;
+            try { if (p && typeof p.getQuality === 'function') cur = p.getQuality(); } catch(e) {}
+            try { if (p && typeof p.getSupportedQualityList === 'function') supported = p.getSupportedQualityList(); } catch(e) {}
+            const curQn = normQn(cur);
+            const supportedQn = normList(supported);
+            const supportedText = (() => {
+                if (supported == null) return '-';
+                try {
+                    const s = supportedQn.length ? supportedQn.join(',') : JSON.stringify(supported);
+                    return s.length > 240 ? s.slice(0, 240) + '…' : s;
+                } catch(e) { return String(supported); }
+            })();
+            const last = diag.lastRunAt ? new Date(diag.lastRunAt).toLocaleTimeString() : '-';
+            const playurl = diag.playurl;
+            const playurlText = playurl ? `status=${playurl.status} qn=${playurl.qn ?? '-'} quality=${playurl.quality ?? '-'} accept=${Array.isArray(playurl.accept_quality)?playurl.accept_quality.join(','):'-'}` : '-';
+            const noteMap = {
+                '': '-',
+                'waiting-player': '等待播放器',
+                'no-player': '未找到播放器',
+                'mobile-no-player': '移动端无播放器接口',
+                'requested': '已发起画质请求',
+                'retrying': '重试中',
+                'applied': '已生效',
+                'not-applied': '未生效',
+                'server-limited': '服务端限制（未登录）',
+                'playurl-blocked': 'playurl异常（风控/拦截）',
+                'unstable-playback': '播放不稳定（可能冲突）',
+                'video-error': '视频错误（可能被拦截）',
+                'request-failed': '播放器拒绝请求',
+            };
+            el.innerHTML = [
+                `用户选择：${diag.userWantedLabel ?? '-'}`,
+                `当前Qn：${curQn ?? '-'}`,
+                `播放器可选：${supportedText}`,
+                `偏好Qn：${diag.preferQn ?? '-'}`,
+                `请求Qn：${diag.requested ?? '-'}`,
+                `结果Qn：${normQn(diag.resultQn) ?? '-'}`,
+                `状态：${noteMap[diag.note ?? ''] ?? (diag.note ?? '-')}`,
+                `playurl：${playurlText}`,
+                `更新时间：${last}`,
+            ].join('<br>');
+            if (showToast) Toast.info('已刷新画质状态');
         }
 
         renderLogs() {
